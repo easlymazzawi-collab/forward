@@ -213,6 +213,8 @@ def make_slot():
         "all_mode":          False,
         # [FIX-PENDING] đếm album đang fetch — update_menu chờ về 0
         "_album_pending":    0,
+        # Đếm tổng media files trong batch (album = N items, single = 1 nếu có media)
+        "total_media_count": 0,
     }
 
 state = {
@@ -247,7 +249,8 @@ def reset_slot(slot):
     slot["topic_title"]      = None
     slot["topic_checked"]    = False
     slot["all_mode"]         = False
-    slot["_album_pending"]   = 0
+    slot["_album_pending"]    = 0
+    slot["total_media_count"] = 0
     slot.pop("_topic_event", None)
 
 def reset_state():
@@ -769,9 +772,12 @@ async def load_ads():
 # ─────────────────────────────────────────────────────────
 
 def get_menu(n_content):
-    ads_count = max(1, len(active_slot()["ads_msgs"]))
+    slot      = active_slot()
+    ads_count = max(1, len(slot["ads_msgs"]))
     best      = max(1, round(n_content / ads_count))
-    lines     = [f"📥 Đã nhận {n_content} bài\n━━━━━━━━━━━━━━━"]
+    media_cnt = slot.get("total_media_count", 0)
+    media_str = f" / {media_cnt} media" if media_cnt > 0 else ""
+    lines     = [f"📥 Đã nhận {n_content} bài{media_str}\n━━━━━━━━━━━━━━━"]
     for i in range(1, 11):
         mark = " ✅" if i == best else ""
         lines.append(f"/done{i} — {i} content/ads{mark}")
@@ -1134,8 +1140,10 @@ async def build_sequence(content_per_ads=1, mode="normal"):
     n            = len(contents)
     ads_chat     = slot["ads_chat_id"] or ADS_CHAT
     content_chat = SAVED_MESSAGES
+    media_cnt    = slot.get("total_media_count", 0)
+    media_str    = f"{n} bài / {media_cnt} media" if media_cnt else f"{n} bài"
 
-    log("BUILD", f"mode={mode} n={n} ads={len(slot['ads_msgs'])} cpa={content_per_ads}")
+    log("BUILD", f"mode={mode} n={n} media={media_cnt} ads={len(slot['ads_msgs'])} cpa={content_per_ads}")
 
     if not slot["ads_msgs"]:
         log("BUILD", "Không có ads — forward content không xen ads")
@@ -1147,7 +1155,7 @@ async def build_sequence(content_per_ads=1, mode="normal"):
         chan_lines, cmd_map = build_channel_commands(channels)
         slot["channel_commands"] = cmd_map
         await safe_send(
-            f"⚠️ Không có ads — forward {n} bài không xen ads.\n"
+            f"⚠️ Không có ads — forward {media_str} không xen ads.\n"
             f"━━━━━━━━━━━━━━━\n"
             f"📡 Tap lệnh để forward:\n{chan_lines}\n"
             f"━━━━━━━━━━━━━━━\n"
@@ -1232,7 +1240,7 @@ async def build_sequence(content_per_ads=1, mode="normal"):
             names = ", ".join(ch["title"] for ch in results)
             await safe_send(
                 f"🔄 Topic '{slot.get('topic_title')}' (lượt {rr_display}) → /{picked_cmd}\n"
-                f"✅ Xếp {n} bài + {ads_used} ads → tự forward tới {len(results)} kênh: {names}"
+                f"✅ Xếp {media_str} + {ads_used} ads → tự forward tới {len(results)} kênh: {names}"
             )
             await _start_forward(slot, results, f"/{picked_cmd}")
             return
@@ -1244,7 +1252,7 @@ async def build_sequence(content_per_ads=1, mode="normal"):
                 names = ", ".join(ch["title"] for ch in results)
                 await safe_send(
                     f"⚠️ /{picked_cmd} không có kênh → fallback /{fallback_cmd}\n"
-                    f"✅ Xếp {n} bài + {ads_used} ads → tự forward tới {len(results)} kênh: {names}"
+                    f"✅ Xếp {media_str} + {ads_used} ads → tự forward tới {len(results)} kênh: {names}"
                 )
                 await _start_forward(slot, results, f"/{fallback_cmd}")
                 return
@@ -1253,7 +1261,7 @@ async def build_sequence(content_per_ads=1, mode="normal"):
         opts = "\n\n".join(f"/{c}" for c in mapped_cmds)
         await safe_send(
             f"⚠️ Topic '{slot.get('topic_title')}' — tất cả kênh đều không resolve được.\n"
-            f"✅ Đã xếp {n} bài + {ads_used} ads. Vui lòng chọn tay:\n\n{opts}\n\n/skip — bỏ qua"
+            f"✅ Đã xếp {media_str} + {ads_used} ads. Vui lòng chọn tay:\n\n{opts}\n\n/skip — bỏ qua"
         )
         return
 
@@ -1264,7 +1272,7 @@ async def build_sequence(content_per_ads=1, mode="normal"):
             names = ", ".join(ch["title"] for ch in results)
             await safe_send(
                 f"🎯 Topic '{slot.get('topic_title')}' → /{mapped_cmd}\n"
-                f"✅ Xếp {n} bài + {ads_used} ads → tự forward tới {len(results)} kênh: {names}"
+                f"✅ Xếp {media_str} + {ads_used} ads → tự forward tới {len(results)} kênh: {names}"
             )
             await _start_forward(slot, results, f"/{mapped_cmd}")
             return
@@ -1284,7 +1292,7 @@ async def build_sequence(content_per_ads=1, mode="normal"):
                 f"Mở {TOPIC_MAP_TXT}, thêm: {slot.get('topic_title')} = <tenkenh>")
 
     await safe_send(
-        f"✅ Xếp xong: {n} bài + {ads_used} ads\n"
+        f"✅ Xếp xong: {media_str} + {ads_used} ads\n"
         f"━━━━━━━━━━━━━━━\n"
         f"📡 Tap lệnh để forward:\n{chan_lines}\n"
         f"━━━━━━━━━━━━━━━\n"
@@ -1310,7 +1318,9 @@ async def do_all_forward(slot):
     slot["final_sequence"]   = seq
     slot["awaiting_channel"] = True
     slot["waiting"]          = False
-    await safe_send(f"📦 /all: up {len(seq)} bài → TẤT CẢ {len(channels)} kênh (không ads, ẩn tên).")
+    media_cnt = slot.get("total_media_count", 0)
+    media_str = f"{len(seq)} bài / {media_cnt} media" if media_cnt else f"{len(seq)} bài"
+    await safe_send(f"📦 /all: up {media_str} → TẤT CẢ {len(channels)} kênh (không ads, ẩn tên).")
     await _start_forward(slot, channels, "/all")
 
 
@@ -1323,16 +1333,20 @@ async def do_all_forward(slot):
 # ─────────────────────────────────────────────────────────
 
 async def do_forward_job(slot, results):
-    sequence = slot["final_sequence"]
+    sequence    = slot["final_sequence"]
+    content_n   = len(slot["content_msgs"])
+    content_med = slot.get("total_media_count", 0)
 
     # Tracking theo id để tránh nhầm kênh trùng tên [FIX-C]
     ok_ids   = set()
     err_ids  = set()
     dead_ids = set()
 
-    dead_killed = []
-    fail_recap  = []
-    sem         = asyncio.Semaphore(FWD_MAX_CONCURRENT_CHANNELS)
+    dead_killed  = []
+    fail_recap   = []
+    # media forwarded per channel (sent_count trong v20 = số msg ids thực tế)
+    ch_media_ok: dict = {}
+    sem = asyncio.Semaphore(FWD_MAX_CONCURRENT_CHANNELS)
 
     async def _fwd_one(ch):
         ch_id    = ch["id"]
@@ -1355,7 +1369,8 @@ async def do_forward_job(slot, results):
                     log("DEAD", f"💀 {ch_label} — CHẾT, lưu {len(failed_items)} bài | {dead_reason}")
                 else:
                     ok_ids.add(ch_id)
-                    log("FWD", f"✓ {ch_label} — OK {sent} msg, fail={len(failed_items)}")
+                    ch_media_ok[ch_id] = sent   # sent = số media IDs đã fwd thành công
+                    log("FWD", f"✓ {ch_label} — OK {sent} media, fail={len(failed_items)}")
                     if failed_items:
                         record_failed(ch_id, ch["title"], failed_items)
                         fail_recap.append((ch["title"], len(failed_items)))
@@ -1369,11 +1384,19 @@ async def do_forward_job(slot, results):
     async with fwd_lock:
         await asyncio.gather(*[_fwd_one(ch) for ch in results])
 
+    # Tổng media forwarded (tính trên 1 kênh OK đại diện, vì các kênh gửi cùng sequence)
+    total_ok_media = max(ch_media_ok.values()) if ch_media_ok else 0
+    media_recv_str = f"{content_n} bài / {content_med} media" if content_med else f"{content_n} bài"
+
     # Summary
-    lines = [f"✅ Xong! Forward tới {len(results)} kênh"]
+    lines = [
+        f"✅ Xong! Forward → {len(results)} kênh",
+        f"  📥 Nhận: {media_recv_str}",
+        f"  📤 Forward: {total_ok_media} media/kênh",
+    ]
     if ok_ids:
-        ok_names = [f"{ch['title']}(id={ch['id']})" for ch in results if ch["id"] in ok_ids]
-        lines.append(f"  ✓ OK: {', '.join(ok_names)}")
+        ok_names = [ch["title"] for ch in results if ch["id"] in ok_ids]
+        lines.append(f"  ✓ OK ({len(ok_ids)}): {', '.join(ok_names)}")
     if dead_killed:
         lines.append(f"  💀 Kênh chết (đã xóa): {', '.join(dead_killed)}")
     if err_ids:
@@ -1408,10 +1431,17 @@ async def _start_forward(slot, results, query_display: str = ""):
     names = ", ".join(ch["title"] for ch in results)
     if len(names) > 300:
         names = names[:300] + f"… (+{len(results)} kênh)"
-    await safe_send(
-        f"📡 Forward → {len(results)} kênh: {names}\n▶️ Chạy nền — bạn có thể forward bài mới ngay!"
-    )
+    content_n   = len(slot["content_msgs"])
+    content_med = slot.get("total_media_count", 0)
+    media_str   = f"{content_n} bài / {content_med} media" if content_med else f"{content_n} bài"
     slot["awaiting_channel"] = False
+    n_active = len([s for s in state["slots"] if not s["waiting"] and not s["awaiting_channel"]])
+    slot_info = f" | slot #{len(state['slots'])}" if len(state["slots"]) > 1 else ""
+    await safe_send(
+        f"📡 Forward → {len(results)} kênh: {names}\n"
+        f"📦 {media_str} — {len(slot['final_sequence'])} seq items{slot_info}\n"
+        f"▶️ Chạy nền — bạn có thể forward bài mới ngay!"
+    )
     new_s = make_slot()
     state["slots"].append(new_s)
     await load_ads_into(new_s)
@@ -1788,7 +1818,10 @@ async def handler(client, msg: Message):
                     log("ERROR", f"Bỏ album {gid} — không fetch được sau 3 lần")
                     return
                 slot["content_msgs"].append(album[0].id)
-                log("MSG", f"Album {gid} ({len(album)} items) — bài #{len(slot['content_msgs'])}")
+                slot["total_media_count"] = slot.get("total_media_count", 0) + len(album)
+                log("MSG", f"Album {gid} ({len(album)} items) — "
+                           f"bài #{len(slot['content_msgs'])} | "
+                           f"total_media={slot['total_media_count']}")
             except Exception as e:
                 log("ERROR", f"Album {gid} exception: {e}")
                 return
@@ -1798,7 +1831,12 @@ async def handler(client, msg: Message):
                     slot["seen_media_groups"].discard(gid)
         else:
             slot["content_msgs"].append(msg.id)
-            log("MSG", f"Bài #{len(slot['content_msgs'])} id={msg.id}")
+            has_media = bool(msg.media)
+            if has_media:
+                slot["total_media_count"] = slot.get("total_media_count", 0) + 1
+            log("MSG", f"Bài #{len(slot['content_msgs'])} id={msg.id}"
+                       f"{' (media)' if has_media else ' (text)'}"
+                       f" | total_media={slot.get('total_media_count', 0)}")
 
         asyncio.ensure_future(update_menu(len(slot["content_msgs"])))
         return
