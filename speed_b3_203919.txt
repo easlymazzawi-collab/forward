@@ -1,0 +1,40 @@
+📊 KẾT QUẢ BATCH #3 — 20:39:18
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Tổng bài    : 9  (đơn: 2, album: 7)
+Thời gian   : 16ms
+Tốc độ      : 562.5 bài/s
+
+━━ 1. RESOLVE TOPIC ━━━━━━━━━━━━
+  OK / Fail    : 9 / 0  (0% fail)
+  Time avg/max : 377ms / 562ms
+  FloodWait    : không có ✅
+
+━━ 2. ALBUM FETCH ━━━━━━━━━━━━━━
+  Time avg/max : 636ms / 734ms
+  Thành công tại attempt:
+    #1 (delay 0.5s): 7 album
+
+━━ 3. ARRIVE GAP (Telegram → handler) ━━
+  avg / max : 2ms / 16ms
+  Gap > 1s  : 0 lần ✅
+
+━━ 4. QUEUE BACKLOG (handler nhanh hơn worker) ━━
+  Max backlog  : 29 items
+  ⚠️ Backlog cao — worker xử lý không kịp handler
+
+━━ 5. WORKER LAG (arrive → xử lý xong) ━━
+  avg / max : 4.04s / 7.84s
+  Lag > 5s  : 3 bài
+    bài #7: 6.03s
+    bài #8: 6.97s
+    bài #9: 7.84s
+
+━━ 6. THỨ TỰ: ✅ ĐÚNG ━━━━━━━━━━━━━
+
+━━ 7. GỢI Ý TỐI ƯU V24 ━━━━━━━━━━━━
+  Worker xử lý 1 bài avg : 871ms
+  Ước tính 40 bài        : 34.86s
+  → update_menu wait nên : >= 34.9s
+
+━━ Topics:
+  rauhongvn: 9 bài (100%)
