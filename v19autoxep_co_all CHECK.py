@@ -1,5 +1,5 @@
 """
-tool__tauto_nostage.py  v19
+tool__tauto_nostage.py  v20
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 Luồng hoạt động:
   1. Forward bài vào Saved Messages
@@ -37,6 +37,22 @@ Fixes v19 (so với v18):
   [FIX-3] album gom bài: discard seen_media_groups trong finally
   [FIX-4] reset_slot trong finally của do_forward_job
   [FIX-5] concurrent 2, base delay 1.5s
+
+Fixes v20 (so với v19):
+  [BATCH]    forward_sequence_to_channel: thay vì forward từng msg 1 (1.5s/msg),
+             nay gom msgs liên tiếp cùng src_chat thành batch rồi gửi 1 lần
+             qua ForwardMessages(id=[...]) → nhanh hơn đáng kể, ít FloodWait.
+             TokenBucket + per-channel timestamp kiểm soát rate (từ asmtoki).
+             Batch lỗi → split đôi retry tự động để cô lập id xấu.
+
+  [FIX-PENDING] update_menu: race condition khi single msg arrive nhanh trong
+             lúc album đang fetch chậm → update_menu thấy count==n sai →
+             build sequence thiếu bài.
+             Fix: _album_pending counter trong slot; update_menu chờ về 0
+             trước khi so sánh count (tối đa 15s).
+
+  [FIX-EXPAND] forward_sequence_to_channel: expand album ids trước khi batch,
+             dùng seen_groups LOCAL tránh skip album giữa các kênh.
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 """
 
@@ -83,6 +99,14 @@ FWD_MAX_RETRY               = 6
 FWD_BETWEEN_CHANNELS_SEC    = 2.0
 FWD_MAX_CONCURRENT_CHANNELS = 2
 
+# ── Batch forwarding (từ asmtoki) ──────────────────────────
+# Thay vì forward từng msg 1 (1.5s/msg), gom thành batch rồi
+# gửi một ForwardMessages với nhiều id → nhanh hơn ~50x.
+FWD_BATCH_SIZE      = 50    # ids tối đa / ForwardMessages (TG cap 100)
+FWD_BATCH_MIN_DELAY = 1.0   # giây giữa 2 batch liên tiếp tới cùng kênh đích
+FWD_GLOBAL_RATE     = 10.0  # max requests/s global (chung toàn bộ)
+FWD_GLOBAL_BURST    = 15    # burst capacity của token bucket
+
 DEAD_CHANNEL_ERRORS = (
     ChannelInvalid,
     ChannelPrivate,
@@ -94,6 +118,39 @@ SKIP_NOT_DEAD_ERRORS = (
     ChatWriteForbidden,
     ChatAdminRequired,
 )
+
+
+# ─────────────────────────────────────────────────────────
+# TokenBucket — rate limiter cho batch forward (từ asmtoki)
+# ─────────────────────────────────────────────────────────
+
+class TokenBucket:
+    def __init__(self, rate: float, capacity: float):
+        self.rate     = rate
+        self.capacity = capacity
+        self.tokens   = capacity
+        self.last     = time.monotonic()
+        self.lock     = asyncio.Lock()
+
+    async def acquire(self, n: float = 1.0):
+        async with self.lock:
+            now     = time.monotonic()
+            elapsed = now - self.last
+            self.tokens = min(self.capacity, self.tokens + elapsed * self.rate)
+            self.last   = now
+            if self.tokens >= n:
+                self.tokens -= n
+                return
+            need = n - self.tokens
+            wait = need / self.rate
+            self.tokens = 0
+            self.last   = now + wait
+        await asyncio.sleep(wait)
+
+
+# Global token bucket — dùng chung cho tất cả kênh đích
+_global_bucket: "TokenBucket | None" = None
+
 
 app = Client("test_session", api_id=API_ID, api_hash=API_HASH)
 
@@ -154,6 +211,8 @@ def make_slot():
         "topic_title":       None,
         "topic_checked":     False,
         "all_mode":          False,
+        # [FIX-PENDING] đếm album đang fetch — update_menu chờ về 0
+        "_album_pending":    0,
     }
 
 state = {
@@ -188,6 +247,7 @@ def reset_slot(slot):
     slot["topic_title"]      = None
     slot["topic_checked"]    = False
     slot["all_mode"]         = False
+    slot["_album_pending"]   = 0
     slot.pop("_topic_event", None)
 
 def reset_state():
@@ -727,6 +787,17 @@ def get_menu(n_content):
 async def update_menu(n):
     await asyncio.sleep(2)
     slot = active_slot()
+    if not slot["waiting"]:
+        return
+
+    # [FIX-PENDING] chờ tất cả album đang fetch xong trước khi so sánh count.
+    # Tránh race condition: single msg arrive nhanh → count == n đúng tạm thời
+    # trong lúc album chậm hơn vẫn chưa append → build sequence thiếu bài.
+    for _ in range(30):  # tối đa 15s
+        if slot.get("_album_pending", 0) <= 0:
+            break
+        await asyncio.sleep(0.5)
+
     if len(slot["content_msgs"]) != n or not slot["waiting"]:
         return
 
@@ -782,7 +853,7 @@ async def update_menu(n):
 
 
 # ─────────────────────────────────────────────────────────
-# Raw forward
+# Raw forward (helper dùng trong hide-sender path / fallback đơn lẻ)
 # ─────────────────────────────────────────────────────────
 
 async def raw_forward(from_peer, to_peer, ids: list):
@@ -800,20 +871,85 @@ async def raw_forward(from_peer, to_peer, ids: list):
 
 
 # ─────────────────────────────────────────────────────────
-# Forward sequence → 1 kênh
+# Batch forward core — từ asmtoki
 #
-# [FIX-A] sequence phải là bản sao riêng cho mỗi kênh (truyền từ caller)
-#         seen_groups là set LOCAL, không dùng chung → album không bị skip
+# Gửi batch ids qua ForwardMessages. Lỗi batch > 1 → split đôi retry
+# để cô lập id xấu. FloodWait → ngủ global rồi retry. Dead → trả ngay.
+# Returns (ok_ids, fail_ids, dead_error_str | None)
+# ─────────────────────────────────────────────────────────
+
+async def _try_batch_raw(
+    from_peer, to_peer, ids: list,
+    bucket: TokenBucket, last_ts: list,
+):
+    if not ids:
+        return [], [], None
+
+    while True:
+        # Per-channel delay (tránh spam cùng 1 dst)
+        elapsed = time.monotonic() - last_ts[0]
+        gap     = FWD_BATCH_MIN_DELAY + random.uniform(0, 0.3)
+        if elapsed < gap:
+            await asyncio.sleep(gap - elapsed)
+
+        await bucket.acquire(1)
+        last_ts[0] = time.monotonic()
+
+        # [FIX-2] flood gate trước mỗi request
+        while True:
+            remain = _flood_until - time.monotonic()
+            if remain <= 0:
+                break
+            log("FLOOD", f"Chờ flood gate {remain:.0f}s — batch {len(ids)} ids")
+            await asyncio.sleep(remain)
+
+        try:
+            await raw_forward(from_peer, to_peer, ids)
+            return list(ids), [], None
+
+        except FloodWait as e:
+            wait = e.value + 3
+            log("FLOOD", f"FloodWait {wait}s (batch={len(ids)}) → global wait")
+            await flood_wait_globally(wait, source="batch_raw")
+            continue
+
+        except DEAD_CHANNEL_ERRORS as e:
+            err = f"{type(e).__name__}: {str(e)[:80]}"
+            log("DEAD", f"Dead channel trong batch: {err}")
+            return [], list(ids), err
+
+        except SKIP_NOT_DEAD_ERRORS as e:
+            log("SKIP", f"Skip channel ({type(e).__name__}) trong batch")
+            return [], list(ids), f"SKIP:{type(e).__name__}"
+
+        except Exception as e:
+            if len(ids) > 1:
+                log("WARN", f"batch={len(ids)} lỗi ({type(e).__name__}) → split đôi retry")
+                mid = len(ids) // 2
+                lok, lf, ld = await _try_batch_raw(from_peer, to_peer, ids[:mid], bucket, last_ts)
+                if ld:
+                    return lok, lf + ids[mid:], ld
+                rok, rf, rd = await _try_batch_raw(from_peer, to_peer, ids[mid:], bucket, last_ts)
+                return lok + rok, lf + rf, rd
+            log("ERROR", f"id={ids[0]} fail: {type(e).__name__}: {str(e)[:100]}")
+            return [], list(ids), None
+
+
+# ─────────────────────────────────────────────────────────
+# Forward sequence → 1 kênh  (BATCH MODE — từ asmtoki)
 #
-# [FIX-B] msg.empty sau max retry → skip (không ghi failed)
-#         vì message có thể bị xóa khỏi Saved Messages, không phải lỗi kênh đích
-#
-# [FIX-2] flood gate check bằng while loop trước mỗi attempt
+# [FIX-A]  sequence là bản sao riêng cho mỗi kênh (caller deepcopy)
+# [FIX-B]  msg.empty sau max retry → skip, không ghi failed
+# [FIX-2]  flood gate check trước mỗi request (trong _try_batch_raw)
+# [BATCH]  gom msgs liên tiếp cùng src_chat → 1 ForwardMessages / batch
+#          → thay vì N lần gọi (mỗi lần 1 msg + 1.5s delay) thành 1 lần
+#          → giảm thời gian forward ~50x, giảm FloodWait risk
 # ─────────────────────────────────────────────────────────
 
 async def forward_sequence_to_channel(target_id, sequence):
     """
-    sequence: list[(src_chat, msg_id)] — BẢN SAO RIÊNG cho kênh này (caller deepcopy)
+    Batch-forward sequence tới target_id.
+    sequence: list[(src_chat, msg_id)] — BẢN SAO RIÊNG cho kênh này.
     Returns: (sent_count, failed_items, dead_reason)
     """
     to_peer    = await app.resolve_peer(target_id)
@@ -824,23 +960,31 @@ async def forward_sequence_to_channel(target_id, sequence):
             peer_cache[chat_id] = await app.resolve_peer(chat_id)
         return peer_cache[chat_id]
 
-    # seen_groups: LOCAL cho kênh này — không share với kênh khác [FIX-A]
-    seen_groups  = set()
-    sent_count   = 0
+    # Per-channel token bucket + timestamp ref cho batch delay
+    bucket  = TokenBucket(FWD_GLOBAL_RATE, FWD_GLOBAL_BURST)
+    last_ts = [0.0]
+
+    # ── Bước 1: Expand sequence → gom id thật (kể cả album) ────────
+    # expanded: list of (src_chat, [real_msg_ids], original_seq_item)
+    # Bước này fetch metadata từng msg để lấy album ids.
+    # Giữ đúng THỨ TỰ của sequence gốc.
+    expanded     = []
+    seen_groups  = set()   # LOCAL, không share giữa kênh [FIX-A]
     failed_items = []
     dead_reason  = None
 
-    for seq_idx, (src_chat, msg_id) in enumerate(sequence):
-        last_err = None
-        sent_ok  = False
+    for seq_item in sequence:
+        src_chat, msg_id = seq_item
+        last_err   = None
+        item_done  = False
 
         for attempt in range(FWD_MAX_RETRY):
-            # [FIX-2] chờ flood gate bằng while loop
+            # flood gate
             while True:
                 remain = _flood_until - time.monotonic()
                 if remain <= 0:
                     break
-                log("FLOOD", f"Chờ flood gate {remain:.0f}s — msg={msg_id}")
+                log("FLOOD", f"Flood gate {remain:.0f}s — expand {src_chat}/{msg_id}")
                 await asyncio.sleep(remain)
 
             try:
@@ -848,71 +992,134 @@ async def forward_sequence_to_channel(target_id, sequence):
 
                 if msg.empty:
                     if attempt < FWD_MAX_RETRY - 1:
-                        log("WARN", f"msg empty attempt {attempt+1}/{FWD_MAX_RETRY}, retry 3s: {src_chat}/{msg_id}")
+                        log("WARN", f"msg empty attempt {attempt+1}/{FWD_MAX_RETRY}, retry 3s: "
+                                    f"{src_chat}/{msg_id}")
                         await asyncio.sleep(3)
                         last_err = Exception("msg.empty")
                         continue
-                    # [FIX-B] empty sau max retry → skip, KHÔNG ghi vào failed
-                    # (message bị xóa khỏi Saved Messages — không phải lỗi kênh đích)
-                    log("WARN", f"msg empty sau {FWD_MAX_RETRY} lần → skip (đã xóa khỏi Saved?): {src_chat}/{msg_id}")
-                    sent_ok = True   # mark skip để không append failed_items
+                    # [FIX-B] empty sau max retry → skip (không phải lỗi kênh đích)
+                    log("WARN", f"msg empty sau {FWD_MAX_RETRY} lần → skip: {src_chat}/{msg_id}")
+                    item_done = True
                     break
-
-                from_peer = await get_peer(src_chat)
 
                 if msg.media_group_id:
                     key = (src_chat, msg.media_group_id)
                     if key in seen_groups:
-                        # Album đã forward rồi (item khác của cùng album)
-                        sent_ok = True
+                        # Album đã xử lý (item khác của cùng album)
+                        item_done = True
                         break
                     seen_groups.add(key)
                     album = await app.get_media_group(src_chat, msg_id)
                     ids   = [m.id for m in album]
-                    if not ids:
-                        log("WARN", f"Album rỗng: {key}")
-                        sent_ok = True
-                        break
-                    await raw_forward(from_peer, to_peer, ids)
-                    log("FWD", f"  album {msg.media_group_id} ({len(ids)} items) → ch={target_id}")
+                    if ids:
+                        expanded.append((src_chat, ids, seq_item))
+                    item_done = True
+                    break
                 else:
-                    await raw_forward(from_peer, to_peer, [msg_id])
-                    log("FWD", f"  msg={msg_id} → ch={target_id}")
-
-                sent_count += 1
-                sent_ok     = True
-                await asyncio.sleep(FWD_BASE_DELAY_SEC + random.uniform(-FWD_JITTER_SEC, FWD_JITTER_SEC))
-                break
+                    expanded.append((src_chat, [msg_id], seq_item))
+                    item_done = True
+                    break
 
             except FloodWait as e:
                 wait = e.value + 3
-                log("FLOOD", f"FloodWait {wait}s — msg={msg_id} ch={target_id} attempt {attempt+1}/{FWD_MAX_RETRY}")
-                await flood_wait_globally(wait, source=f"ch={target_id}")
+                log("FLOOD", f"FloodWait {wait}s — get_messages {src_chat}/{msg_id}")
+                await flood_wait_globally(wait, source=f"expand ch={target_id}")
                 last_err = e
 
-            except DEAD_CHANNEL_ERRORS as e:
-                dead_reason = f"{type(e).__name__}: {str(e)[:80]}"
-                log("DEAD", f"Kênh {target_id} chết: {dead_reason}")
-                # Trả về các bài chưa kịp forward (từ seq_idx trở đi)
-                return sent_count, list(sequence[seq_idx:]), dead_reason
+            except DEAD_CHANNEL_ERRORS as dead_exc:
+                dead_reason    = f"{type(dead_exc).__name__}: {str(dead_exc)[:80]}"
+                log("DEAD", f"Kênh {target_id} chết khi expand: {dead_reason}")
+                already_expanded = {ex[2] for ex in expanded}
+                remaining = [
+                    s for s in sequence
+                    if s not in already_expanded and s != seq_item
+                ]
+                return 0, failed_items + [seq_item] + remaining, dead_reason
 
-            except SKIP_NOT_DEAD_ERRORS as e:
-                log("SKIP", f"Skip kênh {target_id} ({type(e).__name__}): {str(e)[:80]}")
-                return sent_count, list(sequence[seq_idx:]), None
+            except SKIP_NOT_DEAD_ERRORS as skip_exc:
+                log("SKIP", f"Skip kênh {target_id} ({type(skip_exc).__name__})")
+                return 0, [], None
 
             except Exception as e:
                 last_err = e
                 backoff  = 2 * (attempt + 1) + random.uniform(0, 1.5)
-                log("WARN", f"forward msg={msg_id} ch={target_id} attempt {attempt+1}/{FWD_MAX_RETRY}: "
+                log("WARN", f"expand {src_chat}/{msg_id} attempt {attempt+1}/{FWD_MAX_RETRY}: "
                             f"{type(e).__name__}: {e} — retry {backoff:.1f}s")
                 await asyncio.sleep(backoff)
 
-        if not sent_ok:
-            failed_items.append((src_chat, msg_id))
-            log("ERROR", f"Bỏ msg={msg_id} sau {FWD_MAX_RETRY} lần: {last_err}")
+        if not item_done:
+            failed_items.append(seq_item)
+            log("ERROR", f"Không expand {src_chat}/{msg_id} sau {FWD_MAX_RETRY} lần: {last_err}")
+
+    # ── Bước 2: Gom msgs liên tiếp cùng src_chat thành group ────────
+    # groups: [(src_chat, [(ids_list, orig_seq_item), ...]), ...]
+    # Mục tiêu: gửi 1 ForwardMessages / group thay vì N lần
+    groups: list = []
+    for src_chat, ids, orig in expanded:
+        if groups and groups[-1][0] == src_chat:
+            groups[-1][1].append((ids, orig))
+        else:
+            groups.append((src_chat, [(ids, orig)]))
+
+    # ── Bước 3: Batch-forward từng group ────────────────────────────
+    sent_count = 0
+
+    for g_idx, (src_chat, items) in enumerate(groups):
+        try:
+            from_peer = await get_peer(src_chat)
+        except DEAD_CHANNEL_ERRORS as dead_exc:
+            dead_reason = f"{type(dead_exc).__name__}: {str(dead_exc)[:80]}"
+            # Gom tất cả origs từ group hiện tại + các group còn lại
+            leftover = [orig for _, orig in items]
+            for _, remaining_items in groups[g_idx + 1:]:
+                leftover += [orig for _, orig in remaining_items]
+            return sent_count, failed_items + leftover, dead_reason
+
+        # Flatten tất cả ids trong group (giữ đúng thứ tự)
+        all_ids    = [mid for ids, _orig in items for mid in ids]
+        id_to_orig = {mid: orig for ids, orig in items for mid in ids}
+
+        for batch_start in range(0, len(all_ids), FWD_BATCH_SIZE):
+            batch = all_ids[batch_start : batch_start + FWD_BATCH_SIZE]
+
+            ok_ids, fail_ids, dead_err = await _try_batch_raw(
+                from_peer, to_peer, batch, bucket, last_ts
+            )
+
+            sent_count += len(ok_ids)
+            log("FWD", f"  batch×{len(batch)} (ok={len(ok_ids)} fail={len(fail_ids)}) "
+                       f"src={src_chat} → ch={target_id}")
+
+            if dead_err:
+                is_dead     = not dead_err.startswith("SKIP:")
+                dead_reason = dead_err if is_dead else None
+                # Gom các ids chưa forward: phần fail của batch hiện tại +
+                # các batch còn lại trong group + các group tiếp theo
+                remaining_ids  = set(fail_ids) | set(all_ids[batch_start + FWD_BATCH_SIZE:])
+                leftover_origs: list = []
+                seen_origs: set = set()
+                for mid in remaining_ids:
+                    orig = id_to_orig.get(mid)
+                    if orig and id(orig) not in seen_origs:
+                        leftover_origs.append(orig)
+                        seen_origs.add(id(orig))
+                for _, remaining_items in groups[g_idx + 1:]:
+                    for _, orig in remaining_items:
+                        if id(orig) not in seen_origs:
+                            leftover_origs.append(orig)
+                            seen_origs.add(id(orig))
+                return sent_count, failed_items + leftover_origs, dead_reason
+
+            if fail_ids:
+                added_origs: set = set()
+                for fid in fail_ids:
+                    orig = id_to_orig.get(fid)
+                    if orig and id(orig) not in added_origs:
+                        failed_items.append(orig)
+                        added_origs.add(id(orig))
 
     if failed_items:
-        log("FWD", f"⚠️ ch={target_id}: {len(failed_items)} msg fail sau retry")
+        log("FWD", f"⚠️ ch={target_id}: {len(failed_items)} items fail sau retry")
 
     return sent_count, failed_items, dead_reason
 
@@ -1559,11 +1766,13 @@ async def handler(client, msg: Message):
             slot["_topic_event"].set()
 
         # [FIX-3] Album: discard seen_media_groups trong finally khi fetch fail
+        # [FIX-PENDING] tăng _album_pending trước khi fetch, giảm sau khi xong
         if msg.media_group_id:
             gid = msg.media_group_id
             if gid in slot["seen_media_groups"]:
                 return
             slot["seen_media_groups"].add(gid)
+            slot["_album_pending"] = slot.get("_album_pending", 0) + 1
             album = None
             try:
                 for attempt, delay in enumerate([0.5, 1.0, 2.0]):
@@ -1584,6 +1793,7 @@ async def handler(client, msg: Message):
                 log("ERROR", f"Album {gid} exception: {e}")
                 return
             finally:
+                slot["_album_pending"] = max(0, slot.get("_album_pending", 0) - 1)
                 if not album:
                     slot["seen_media_groups"].discard(gid)
         else:
@@ -1856,7 +2066,7 @@ async def handler(client, msg: Message):
 
     if text == "/help":
         await safe_send(
-            "📖 Hướng dẫn v19\n"
+            "📖 Hướng dẫn v20\n"
             "━━━━━━━━━━━━━━━━━━━━━━\n"
             "🚀 Flow:\n"
             "  1. Forward bài vào Saved Messages\n"
@@ -1904,6 +2114,8 @@ async def handler(client, msg: Message):
 # ─────────────────────────────────────────────────────────
 
 async def main():
+    global _global_bucket
+    _global_bucket = TokenBucket(FWD_GLOBAL_RATE, FWD_GLOBAL_BURST)
     log("CONFIG", f"INTERMEDIATE={INTERMEDIATE_CHAT} | ADS_CHAT={ADS_CHAT}")
     ensure_topic_map_txt()
     await app.start()
@@ -1939,7 +2151,7 @@ async def main():
     n_folders  = len(load_folders())
     n_channels = len(load_channels())
     await safe_send(
-        "🤖 Userbot v19 đã khởi động!\n"
+        "🤖 Userbot v20 đã khởi động!\n"
         f"📡 {n_channels} kênh • 📁 {n_folders} folder auto-sync\n"
         "➡️ Forward bài vào Saved Messages → /done* → nhập tên kênh.\n"
         "Gõ /help để xem hướng dẫn."
